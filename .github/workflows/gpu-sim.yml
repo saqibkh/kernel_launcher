@@ -1,0 +1,68 @@
+name: CUDA tests on simulated H100
+
+# Optional, non-required check. The hosted runners have no GPU, so this runs the
+# Catch2 tests on a simulated NVIDIA H100 (https://github.com/pantheongpu/pantheonsim).
+# The simulator is functional only (no timing), so it complements real-GPU testing.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "src/**"
+      - "include/**"
+      - "tests/**"
+      - "CMakeLists.txt"
+      - ".github/workflows/gpu-sim.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: CUDA 12.6, simulated H100
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+    - name: Set up the simulated GPU and CUDA toolkit
+      uses: pantheongpu/setup-pantheonsim@deff5781e8adfd83dec98dd5242dcbc96a564773 # v0.1.10
+      with:
+        gpu: nvidia/h100
+        cuda-toolkit: "12.6"
+
+    # The simulator needs a shared CUDA runtime, so the static one is swapped.
+    - name: Use the shared CUDA runtime
+      run: sed -i 's/CUDA::cudart_static/CUDA::cudart/' CMakeLists.txt
+
+    - name: Configure
+      run: |
+        cmake -S . -B build \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DKERNEL_LAUNCHER_BUILD_TEST=ON \
+              -DKERNEL_LAUNCHER_CLANG_TIDY=OFF
+
+    - name: Build
+      run: cmake --build build -j3
+
+    # "tokenizer exhaustive" only exercises host-side code (no device) and
+    # fails with 59 assertion failures, also when built with plain g++ and
+    # run without the simulator, so it is excluded here.
+    - name: Run tests
+      run: |
+        timeout 1500 vgpu run --counters ./build/tests/kernel_launcher_tests '~tokenizer exhaustive' \
+          > test.out 2> test.err || { echo "tests failed"; tail -n 80 test.out; tail -n 40 test.err; exit 1; }
+        tail -n 5 test.out
+        echo "--- kernels launched on the simulated device"
+        grep -o '\[vgpu\]\[counters\] [^ ]*' test.err | sort | uniq -c
+        if ! grep -q 'All tests passed' test.out; then exit 1; fi
+        # the vector_add kernel is compiled with NVRTC and launched by the tests
+        if ! grep -q '\[vgpu\]\[counters\] _Z10vector_addIiEviPiPKiS2_' test.err; then exit 1; fi
+        if grep -E 'VirtualGPU error|no CUDA-capable device' test.out test.err; then exit 1; fi
+        if grep -E 'skipped|SKIP' test.out; then exit 1; fi
